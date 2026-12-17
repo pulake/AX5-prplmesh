@@ -1,0 +1,31 @@
+#!/bin/sh
+# 保证 LuCI 后台在每次开机后都可用。
+# 背景：首次开机时 uhttpd 偶发没被拉起，重启后即正常；日志缓冲也会被
+# prplMesh 的高频输出冲掉，导致无法定位。这里做三件事：
+#   1) 把 logd 缓冲调到 512KB，保留开机现场；
+#   2) 确保 uhttpd 的开机自启软链接存在；
+#   3) 在 rc.local 启动末尾强制拉起一次（procd 自带 respawn，重复 start 无副作用）。
+# 本脚本由 uci-defaults 在首次开机执行，执行后系统会自动删除，改动持久化到 overlay。
+
+if command -v uci >/dev/null 2>&1; then
+	uci set system.@system[0].log_size='512'
+	uci commit system
+	/etc/init.d/log restart >/dev/null 2>&1 || true
+fi
+
+/etc/init.d/uhttpd enable >/dev/null 2>&1 || true
+
+RC=/etc/rc.local
+[ -f "$RC" ] || { printf '#!/bin/sh\nexit 0\n' > "$RC"; chmod +x "$RC"; }
+if ! grep -q 'uhttpd-boot-fix' "$RC"; then
+	sed -i '/^exit 0$/d' "$RC" || true
+	cat >> "$RC" <<'RCEOF'
+# uhttpd-boot-fix: LuCI 后台自启兜底
+/etc/init.d/uhttpd enable >/dev/null 2>&1
+/etc/init.d/uhttpd start >/dev/null 2>&1
+exit 0
+RCEOF
+	chmod +x "$RC"
+fi
+
+exit 0

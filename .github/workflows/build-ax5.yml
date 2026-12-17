@@ -169,7 +169,11 @@ jobs:
           echo "--- 已生效的设备符号 ---"
           grep "CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_.*=y" .config
           echo "--- 关键包核对 ---"
-          grep -E 'TARGET_MULTI_PROFILE|TARGET_PER_DEVICE_ROOTFS|prplmesh|wpad-openssl|ath11k|nss|luci-app-|USE_APK|CCACHE' .config | head -60
+          # 注意：不能写 `grep ... | head -N`。本步骤开了 pipefail，head 读满提前退出会让
+          # grep 收到 SIGPIPE 报 "write error: Broken pipe" 并以 2 退出，整步被判失败。
+          # 用 sed -n '1,Np' 读完整个输入再截取，不会触发管道提前关闭。
+          grep -E '^#? ?CONFIG_(TARGET_MULTI_PROFILE|TARGET_PER_DEVICE_ROOTFS|USE_APK|CCACHE|PACKAGE_(prplmesh|wpad-openssl|kmod-ath11k|kmod-qca-nss|nss-firmware|luci-app-)|DEFAULT_(prplmesh|wpad-openssl|kmod-ath11k|kmod-qca-nss|nss-firmware|luci-app-))' .config \
+            | sed -n '1,80p'
 
       - name: Write version number
         working-directory: lede

@@ -1,58 +1,86 @@
 #!/bin/sh
-# 保证 LuCI 后台在开机后可用。
+# 保证 LuCI / uhttpd 后台稳定（v3）。
 #
-# 重要修正（不要再加常驻看门狗）：
-#   早期版本曾装过一个每 30s 执行 "/etc/init.d/uhttpd start" 的 procd 看门狗。
-#   它和 uhttpd 自带的 procd respawn 重复管理同一个服务：看门狗在 procd 正处于
-#   respawn 等待期时反复 start，会造成 uhttpd 实例混乱、80 端口反复绑定失败退出，
-#   结果就是 procd 日志里刷屏的 "Instance uhttpd::instance1 in a crash loop"。
-#   因此这里不再安装任何常驻看门狗，崩溃自愈完全交给 uhttpd 自身的 procd respawn。
+# 背景与根因（来自实机日志）：
+#   - dmesg 无 segfault、无 oom-kill，free 内存充足 => 不是内核崩溃或 OOM。
+#   - procd 日志是 "Instance uhttpd::instance1 in a crash loop ..." => uhttpd
+#     进程反复退出后被 procd 拉起。
+#   - 曾手动装过每 30s 执行 /etc/init.d/uhttpd start 的看门狗，它和 uhttpd
+#     自带的 procd respawn 同时管理同一个服务，多个实例抢 80/443 端口，
+#     bind 失败退出 => crash loop。看门狗是 crash loop 的主要来源。
+#   - 命令行 "-n 3" 表示最多 3 个并发 CGI/RPC，插件多时页面并发 XHR 会被拒，
+#     表现为 "backend 打不开 / XHR aborted"。
 #
-# 只做三件低风险的事：
-#   1) 放大 logd 缓冲到 512KB，便于以后留住现场；
-#   2) 确保 uhttpd 开机自启；
-#   3) rc.local 里做一次幂等兜底——仅在 80 端口无人监听时才拉起，避免重复 start。
-# 同时清理历史版本可能残留的看门狗文件，防止 sysupgrade 保留 overlay 后继续作乱。
-# 本脚本由 uci-defaults 在首次开机执行，执行后系统会自动删除。
+# 修复三件事（幂等，可重复执行）：
+#   1) 用正确的 procd respawn：窗口 3600s、最多 10 次、间隔 1s。
+#      旧版误把间隔写成 10000（当成了毫秒），实际单位是秒——会导致崩溃后
+#      等近 3 小时才自愈，这正是"页面死很久"的元凶，必须改正。
+#   2) 提高 uhttpd 并发上限（max_requests / max_connections）。
+#   3) 彻底清掉所有历史看门狗，让 procd 独占管理 uhttpd。
+#   4) 放大 logd 缓冲到 512KB，便于以后抓现场。
+#
+# 重要：uci-defaults 只在首次开机执行。为对抗 sysupgrade 保留 overlay 导致
+# 修复失效，脚本会把同一套"幂等修复"写进 /etc/rc.local，保证每次开机重放。
 
+APPLY_FIX() {
+	# 1) 修正 procd respawn（参数：窗口秒 次数 间隔秒），错了就会"死很久"
+	if [ -f /etc/init.d/uhttpd ]; then
+		sed -i 's/^[[:space:]]*procd_set_param respawn.*/    procd_set_param respawn 3600 10 1 # uhttpd-stability/' \
+			/etc/init.d/uhttpd 2>/dev/null || true
+	fi
+
+	# 2) 提高并发：默认 max_requests=3 会让多插件 LuCI 页面的并发 RPC 被拒
+	if command -v uci >/dev/null 2>&1; then
+		uci -q set uhttpd.main.max_requests='16'
+		uci -q set uhttpd.main.max_connections='200'
+		uci -q commit uhttpd
+	fi
+
+	# 3) 清理所有已知的历史看门狗（含用户手动创建的），避免抢端口
+	for wd in uhttpd-watchdog uhttpd_guard uhttpd-monitor luci-watchdog; do
+		if [ -e "/etc/init.d/$wd" ]; then
+			/etc/init.d/$wd stop >/dev/null 2>&1 || true
+			/etc/init.d/$wd disable >/dev/null 2>&1 || true
+			rm -f "/etc/init.d/$wd" /etc/rc.d/*"$wd" 2>/dev/null || true
+		fi
+	done
+}
+
+# ---- 首次开机：立即应用 ----
 if command -v uci >/dev/null 2>&1; then
 	uci set system.@system[0].log_size='512'
 	uci commit system
 	/etc/init.d/log restart >/dev/null 2>&1 || true
 fi
-
 /etc/init.d/uhttpd enable >/dev/null 2>&1 || true
+APPLY_FIX
 
-# 关键：放宽 procd 对 uhttpd 的 respawn 上限。
-# 默认是 3600s 内崩溃 5 次就永久放弃 respawn，一旦 uhttpd 进入 crash loop，
-# 后台就再也没人拉起（表现为“过一会就打不开，且不会自愈”）。改成 86400s 内
-# 允许 10000 次、间隔 3s，等于让 procd 一直把 uhttpd 拉回来，无需外部看门狗。
-if [ -f /etc/init.d/uhttpd ]; then
-	sed -i 's/^[[:space:]]*procd_set_param respawn.*/    procd_set_param respawn 86400 3 10000/' /etc/init.d/uhttpd 2>/dev/null || true
-fi
-
-# 防御性清理：移除旧版本可能装过的 uhttpd 看门狗（含自启软链接）
-/etc/init.d/uhttpd-watchdog disable >/dev/null 2>&1 || true
-/etc/init.d/uhttpd-watchdog stop >/dev/null 2>&1 || true
-rm -f /etc/init.d/uhttpd-watchdog /etc/rc.d/*uhttpd-watchdog 2>/dev/null || true
-
+# ---- 每次开机重放：写进 rc.local（幂等，不主动 start，不与 procd 抢）----
 RC=/etc/rc.local
 [ -f "$RC" ] || { printf '#!/bin/sh\nexit 0\n' > "$RC"; chmod +x "$RC"; }
-if grep -q 'uhttpd-boot-fix' "$RC"; then
-	# 旧版写的是无条件 start，替换成幂等版本
-	sed -i '/# uhttpd-boot-fix/,/^exit 0$/d' "$RC" || true
+# 先删掉旧版本可能写入的整段（旧段用 uhttpd-boot-fix / uhttpd-stability 标记）
+sed -i '/# uhttpd-stability BEGIN/,/# uhttpd-stability END/d' "$RC" 2>/dev/null || true
+sed -i '/^# uhttpd-boot-fix/,/^exit 0$/d' "$RC" 2>/dev/null || true
+# 在 exit 0 之前插入新段
+sed -i '/^exit 0$/d' "$RC" 2>/dev/null || true
+cat >> "$RC" <<'RCEOF'
+# uhttpd-stability BEGIN (每次开机幂等重放，不主动 start)
+if [ -f /etc/init.d/uhttpd ]; then
+	sed -i 's/^[[:space:]]*procd_set_param respawn.*/    procd_set_param respawn 3600 10 1 # uhttpd-stability/' /etc/init.d/uhttpd 2>/dev/null
 fi
-if ! grep -q 'uhttpd-boot-fix' "$RC"; then
-	sed -i '/^exit 0$/d' "$RC" || true
-	cat >> "$RC" <<'RCEOF'
-# uhttpd-boot-fix: 开机兜底，仅当 80 端口无人监听时才拉起（幂等，不制造 crash loop）
-sleep 5
-if ! netstat -ltn 2>/dev/null | grep -q ':80 '; then
-	/etc/init.d/uhttpd start >/dev/null 2>&1
-fi
+uci -q set uhttpd.main.max_requests='16'
+uci -q set uhttpd.main.max_connections='200'
+uci -q commit uhttpd
+for wd in uhttpd-watchdog uhttpd_guard uhttpd-monitor luci-watchdog; do
+	if [ -e /etc/init.d/$wd ]; then
+		/etc/init.d/$wd stop >/dev/null 2>&1
+		/etc/init.d/$wd disable >/dev/null 2>&1
+		rm -f /etc/init.d/$wd /etc/rc.d/*$wd 2>/dev/null
+	fi
+done
+# uhttpd-stability END
 exit 0
 RCEOF
-	chmod +x "$RC"
-fi
+chmod +x "$RC"
 
 exit 0

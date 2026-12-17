@@ -151,11 +151,14 @@ jobs:
           SHA: ${{ steps.lede.outputs.sha }}
           SHORT: ${{ steps.lede.outputs.short }}
         run: |
-          # 版本号通过 make 变量传入，固件内 /etc/openwrt_release 与 LuCI 系统信息可见
+          # 版本号须在 defconfig 之后追加到 .config（CONFIG_VERSION_NUMBER 非 Kconfig 符号，
+          # 再跑 defconfig 会被清掉），带引号写入，固件内 /etc/openwrt_release 与 LuCI 可见
           VER="25.12-lede-prplmesh-${SHORT}-${DATE}-${SHA}"
-          echo "CONFIG_VERSION_NUMBER=${VER}" >> .config
-          make CONFIG_VERSION_NUMBER="${VER}" defconfig
-          grep -q "CONFIG_VERSION_NUMBER" .config && echo "版本号已写入: ${VER}"
+          printf 'CONFIG_VERSION_NUMBER="%s"\n' "${VER}" >> .config
+          grep -q "^CONFIG_VERSION_NUMBER=\"${VER}\"$" .config \
+            || { echo "::error::版本号写入 .config 失败"; exit 1; }
+          echo "--- 固件版本号 ---"
+          grep '^CONFIG_VERSION_NUMBER=' .config
           echo "VERSION=${VER}" >> "$GITHUB_ENV"
 
       - name: Build firmware
@@ -167,12 +170,17 @@ jobs:
       - name: Verify firmware version in rootfs
         working-directory: lede
         run: |
-          # 从构建产物里自检版本号是否进入 rootfs
-          REL=$(find build_dir/target-aarch64_cortex-a53_musl/root.qualcommax -name openwrt_release 2>/dev/null | head -1)
-          if [ -n "${REL}" ] && grep -q "${VERSION}" "${REL}"; then
+          # 从构建产物里自检版本号是否进入 rootfs（root-<target> 目录名随 target 变化，用通配）
+          REL=$(find build_dir -maxdepth 8 -path "*/root-*/etc/openwrt_release" 2>/dev/null | head -1)
+          if [ -z "${REL}" ]; then
+            echo "::warning::没找到 rootfs 里的 /etc/openwrt_release，跳过版本号自检"
+          elif grep -q "${VERSION}" "${REL}"; then
+            echo "--- ${REL} ---"
+            grep -E 'DISTRIB_RELEASE|DISTRIB_DESCRIPTION' "${REL}"
             echo "版本号自检通过：${VERSION}"
           else
             echo "::warning::未在 rootfs 找到版本号 ${VERSION}，检查构建日志"
+            grep -E 'DISTRIB_RELEASE|DISTRIB_DESCRIPTION' "${REL}" || true
           fi
 
       - name: Collect artifacts

@@ -1,0 +1,237 @@
+name: Build AX5 EasyMesh Firmware (prplMesh)
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_file:
+        description: "配置文件路径"
+        required: true
+        default: "configs/ax5.config"
+      enable_ccache:
+        description: "启用 ccache + dl 缓存加速（首次建缓存，后续编译大幅提速）"
+        type: boolean
+        default: true
+      all_kmods:
+        description: "同时编译全部 kmod 模块并打包"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      CCACHE_MAXSIZE: 4G
+
+    steps:
+      - name: Checkout config repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache cmake cpio curl device-tree-compiler file flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool libyaml-dev lld llvm ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
+            uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
+
+      - name: Clone pulake/lede
+        id: lede
+        env:
+          CONFIG_FILE: ${{ inputs.config_file || 'configs/ax5.config' }}
+        run: |
+          git clone --depth=1 https://github.com/pulake/lede.git lede
+          SHA=$(git -C lede rev-parse --short HEAD)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          DISPLAY=$(TZ='Asia/Shanghai' date +'%Y-%m-%d')
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "date=${DATE}" >> "$GITHUB_OUTPUT"
+          echo "display=${DISPLAY}" >> "$GITHUB_OUTPUT"
+          echo "tag=ax5-prplmesh-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+
+      # 必须在 clone 之后恢复缓存，否则非空目录导致 clone 失败
+      - name: Restore ccache & dl cache
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            lede/.ccache
+            lede/dl
+          key: ax5-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
+          restore-keys: |
+            ax5-ccache-${{ hashFiles('configs/**') }}-
+            ax5-ccache-
+
+      - name: Restore toolchain cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            lede/staging_dir
+            lede/build_dir/host
+            lede/build_dir/toolchain-*
+          key: ax5-toolchain-${{ steps.lede.outputs.sha }}
+          restore-keys: |
+            ax5-toolchain-
+
+      - name: Add zmesh-prplmesh feed
+        working-directory: lede
+        run: |
+          # 按 README 推荐的 feed 方式引入，确保官方 packages feed 已启用
+          grep -q 'zmesh_prplmesh' feeds.conf.default || \
+            echo 'src-git zmesh_prplmesh https://github.com/fxfall/zmesh-prplmesh.git' >> feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Apply .config
+        env:
+          CONFIG_FILE: ${{ inputs.config_file || 'configs/ax5.config' }}
+          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+          ALL_KMODS: ${{ inputs.all_kmods || false }}
+        run: |
+          set -e -o pipefail
+          # 过滤注释/空行后写入，避免中文说明行被误读导致 missing separator
+          grep -vE '^\s*#|^\s*$' "${CONFIG_FILE}" > lede/.config
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> lede/.config
+          fi
+          if [ "${ALL_KMODS}" = "true" ]; then
+            echo "CONFIG_ALL_KMODS=y" >> lede/.config
+          fi
+          cd lede
+          make defconfig
+          # 校验关键选项是否生效
+          grep -q "CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_xiaomi_rm1800=y" .config \
+            || { echo "::error::AX5 设备未生效"; exit 1; }
+          grep -q "CONFIG_PACKAGE_prplmesh-helper=y" .config \
+            || { echo "::error::prplmesh-helper 未生效"; exit 1; }
+          grep -q "CONFIG_PACKAGE_wpad-openssl=y" .config \
+            || echo "::warning::wpad-openssl 未选中，检查基本版 wpad 是否冲突"
+          echo "--- 关键配置校验通过 ---"
+          grep -E 'DEVICE_xiaomi_rm1800|prplmesh|wpad-openssl|CCACHE' .config | head -20
+
+      - name: Write version number
+        working-directory: lede
+        env:
+          DATE: ${{ steps.lede.outputs.date }}
+          DISPLAY: ${{ steps.lede.outputs.display }}
+          SHA: ${{ steps.lede.outputs.sha }}
+        run: |
+          # 版本号通过 make 变量传入，固件内 /etc/openwrt_release 与 LuCI 系统信息可见
+          VER="25.12-lede-AX5prplmesh-${DATE}-${SHA}"
+          echo "CONFIG_VERSION_NUMBER=${VER}" >> .config
+          make CONFIG_VERSION_NUMBER="${VER}" defconfig
+          grep -q "CONFIG_VERSION_NUMBER" .config && echo "版本号已写入: ${VER}"
+          echo "VERSION=${VER}" >> "$GITHUB_ENV"
+
+      - name: Build firmware
+        working-directory: lede
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee build.log
+
+      - name: Verify firmware version in rootfs
+        working-directory: lede
+        run: |
+          # 从构建产物里自检版本号是否进入 rootfs
+          REL=$(find build_dir/target-aarch64_cortex-a53_musl/root.qualcommax -name openwrt_release 2>/dev/null | head -1)
+          if [ -n "${REL}" ] && grep -q "${VERSION}" "${REL}"; then
+            echo "版本号自检通过：${VERSION}"
+          else
+            echo "::warning::未在 rootfs 找到版本号 ${VERSION}，检查构建日志"
+          fi
+
+      - name: Collect artifacts
+        env:
+          ALL_KMODS: ${{ inputs.all_kmods || false }}
+        run: |
+          mkdir -p release
+          TARGET_DIR=lede/bin/targets/qualcommax/ipq60xx
+          find "${TARGET_DIR}" -maxdepth 1 -type f -exec cp -v {} release/ \;
+          if [ "${ALL_KMODS}" = "true" ] && [ -d "${TARGET_DIR}/packages" ]; then
+            tar -C "${TARGET_DIR}" -cf - packages | zstd -T0 -9 -o release/ax5-kmods-packages.tar.zst
+          fi
+          cd release
+          sha256sum * > sha256sums 2>/dev/null || true
+          ls -lh
+
+      - name: Generate release notes
+        env:
+          DATE: ${{ steps.lede.outputs.date }}
+          DISPLAY: ${{ steps.lede.outputs.display }}
+          SHA: ${{ steps.lede.outputs.sha }}
+          CONFIG_FILE: ${{ inputs.config_file || 'configs/ax5.config' }}
+        run: |
+          NOTES=release/RELEASE_NOTES.md
+          cat > "${NOTES}" <<EOF
+          # 红米 AX5（普通版）EasyMesh Agent 固件
+
+          > 基于 pulake/lede + fxfall/zmesh-prplmesh（prplMesh 6.2.0 / EasyMesh R2）编译，
+          > 用于配合 SG350H 的 zte-meshd 主控做有线回程 EasyMesh 组网。
+
+          ## 固件信息
+          | 项目 | 内容 |
+          |---|---|
+          | 编译日期 | ${DISPLAY} |
+          | 源码 | pulake/lede @ \`${SHA}\` |
+          | EasyMesh 栈 | prplMesh 6.2.0-r2 + prplmesh-helper 1.1.0-r1 |
+          | 配置文件 | \`${CONFIG_FILE}\` |
+          | 版本号 | \`${VERSION}\` |
+          | 硬件 | 普通版 AX5 / RM1800 (IPQ6000)，DDR 已升级 1GB |
+
+          ## 本固件包含
+          - **prplMesh 6.2.0**：EasyMesh R2 Controller + Agent（适配主线 hostapd UCI/nl80211）
+          - **prplmesh-helper**：开机/热插拔自动检测上游 1905.1（ethertype 0x893a）帧，
+            自动并口接管为有线 EasyMesh Agent，WPS 自主配对组网
+          - **wpad-openssl**：完整版 wpad，支持 Multi-AP / WPS
+          - **LuCI** 管理界面
+
+          ## 刷机说明
+          1. 普通版 AX5 需先降级原厂 1.0.16 → 开 SSH → 刷 uboot 大分区 → 过渡固件备份全分区。
+          2. 首刷用 \`*-squashfs-factory.ubi\`（配合大分区 uboot），后续升级用 \`*-squashfs-sysupgrade.bin\`。
+          3. 刷机前务必备份 Factory/ART 无线校准分区。
+
+          ## 组网用法（配合 SG350H）
+          - SG350H 开启 zte-mesh 主控并进入配对窗口。
+          - AX5 任意有线口接 SG350H LAN 口，开机后自动检测到 1905.1 帧并切换为有线 Agent。
+          - 也可手动：\`prplmesh-ctl adopt-wired\` 接管，\`prplmesh-ctl wps\` 触发配对。
+          - 查看状态：\`prplmesh-ctl status\`。
+
+          ## 校验
+          下载后请用 \`sha256sums\` 核对文件完整性。
+
+          > 提醒：这是基于刚发布的 zmesh-prplmesh feed 的编译产物，WPS 热重载依赖 hostapd ubus
+          > config_set。如遇配对后 SSID 不生效，先确认 hostapd 为完整版（本固件已默认 wpad-openssl）。
+          EOF
+          echo "发布说明已生成"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.lede.outputs.tag }}
+        run: |
+          cd release
+          git config --global user.email "action@github.com"
+          git config --global user.name "GitHub Action"
+          gh release delete "${TAG}" --yes --cleanup-tag 2>/dev/null || true
+          git push origin ":refs/tags/${TAG}" 2>/dev/null || true
+          gh release create "${TAG}" \
+            --target "${GITHUB_SHA}" \
+            --title "AX5 EasyMesh 固件 ${TAG}" \
+            --notes-file RELEASE_NOTES.md \
+            ./*

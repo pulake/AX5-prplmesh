@@ -3,6 +3,14 @@ name: Build AX5 EasyMesh Firmware (prplMesh)
 on:
   workflow_dispatch:
     inputs:
+      device:
+        description: "机型（普通 AX5 已改 1GB 内存；京东亚瑟为原厂 512MB eMMC）"
+        type: choice
+        required: true
+        default: xiaomi_rm1800
+        options:
+          - xiaomi_rm1800
+          - jdcloud_re-ss-01
       config_file:
         description: "配置文件路径"
         required: true
@@ -54,16 +62,23 @@ jobs:
       - name: Clone pulake/lede
         id: lede
         env:
-          CONFIG_FILE: ${{ inputs.config_file || 'configs/ax5.config' }}
+          DEVICE: ${{ inputs.device || 'xiaomi_rm1800' }}
         run: |
           git clone --depth=1 https://github.com/pulake/lede.git lede
           SHA=$(git -C lede rev-parse --short HEAD)
           DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
           DISPLAY=$(TZ='Asia/Shanghai' date +'%Y-%m-%d')
+          case "${DEVICE}" in
+            xiaomi_rm1800)    SHORT=ax5 ;;
+            jdcloud_re-ss-01) SHORT=arthur ;;
+            *)                SHORT="${DEVICE}" ;;
+          esac
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
           echo "date=${DATE}" >> "$GITHUB_OUTPUT"
           echo "display=${DISPLAY}" >> "$GITHUB_OUTPUT"
-          echo "tag=ax5-prplmesh-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+          echo "device=${DEVICE}" >> "$GITHUB_OUTPUT"
+          echo "short=${SHORT}" >> "$GITHUB_OUTPUT"
+          echo "tag=prplmesh-${SHORT}-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
 
       # 必须在 clone 之后恢复缓存，否则非空目录导致 clone 失败
       - name: Restore ccache & dl cache
@@ -100,6 +115,7 @@ jobs:
 
       - name: Apply .config
         env:
+          DEVICE: ${{ inputs.device || 'xiaomi_rm1800' }}
           CONFIG_FILE: ${{ inputs.config_file || 'configs/ax5.config' }}
           ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
           ALL_KMODS: ${{ inputs.all_kmods || false }}
@@ -107,6 +123,8 @@ jobs:
           set -e -o pipefail
           # 过滤注释/空行后写入，避免中文说明行被误读导致 missing separator
           grep -vE '^\s*#|^\s*$' "${CONFIG_FILE}" > lede/.config
+          # 覆盖设备符号行：配置模板默认普通 AX5，按所选机型替换
+          sed -i "s/CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_[^=]*=y/CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_${DEVICE}=y/" lede/.config
           if [ "${ENABLE_CCACHE}" = "true" ]; then
             printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> lede/.config
           fi
@@ -116,14 +134,14 @@ jobs:
           cd lede
           make defconfig
           # 校验关键选项是否生效
-          grep -q "CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_xiaomi_rm1800=y" .config \
-            || { echo "::error::AX5 设备未生效"; exit 1; }
+          grep -q "CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_${DEVICE}=y" .config \
+            || { echo "::error::机型 ${DEVICE} 未生效"; exit 1; }
           grep -q "CONFIG_PACKAGE_prplmesh-helper=y" .config \
             || { echo "::error::prplmesh-helper 未生效"; exit 1; }
           grep -q "CONFIG_PACKAGE_wpad-openssl=y" .config \
             || echo "::warning::wpad-openssl 未选中，检查基本版 wpad 是否冲突"
-          echo "--- 关键配置校验通过 ---"
-          grep -E 'DEVICE_xiaomi_rm1800|prplmesh|wpad-openssl|CCACHE' .config | head -20
+          echo "--- 机型 ${DEVICE} 关键配置校验通过 ---"
+          grep -E "DEVICE_${DEVICE}|prplmesh|wpad-openssl|CCACHE" .config | head -20
 
       - name: Write version number
         working-directory: lede
@@ -131,9 +149,10 @@ jobs:
           DATE: ${{ steps.lede.outputs.date }}
           DISPLAY: ${{ steps.lede.outputs.display }}
           SHA: ${{ steps.lede.outputs.sha }}
+          SHORT: ${{ steps.lede.outputs.short }}
         run: |
           # 版本号通过 make 变量传入，固件内 /etc/openwrt_release 与 LuCI 系统信息可见
-          VER="25.12-lede-AX5prplmesh-${DATE}-${SHA}"
+          VER="25.12-lede-prplmesh-${SHORT}-${DATE}-${SHA}"
           echo "CONFIG_VERSION_NUMBER=${VER}" >> .config
           make CONFIG_VERSION_NUMBER="${VER}" defconfig
           grep -q "CONFIG_VERSION_NUMBER" .config && echo "版本号已写入: ${VER}"
@@ -164,7 +183,7 @@ jobs:
           TARGET_DIR=lede/bin/targets/qualcommax/ipq60xx
           find "${TARGET_DIR}" -maxdepth 1 -type f -exec cp -v {} release/ \;
           if [ "${ALL_KMODS}" = "true" ] && [ -d "${TARGET_DIR}/packages" ]; then
-            tar -C "${TARGET_DIR}" -cf - packages | zstd -T0 -9 -o release/ax5-kmods-packages.tar.zst
+            tar -C "${TARGET_DIR}" -cf - packages | zstd -T0 -9 -o release/prplmesh-kmods-packages.tar.zst
           fi
           cd release
           sha256sum * > sha256sums 2>/dev/null || true
@@ -172,53 +191,83 @@ jobs:
 
       - name: Generate release notes
         env:
+          DEVICE: ${{ steps.lede.outputs.device }}
+          SHORT: ${{ steps.lede.outputs.short }}
           DATE: ${{ steps.lede.outputs.date }}
           DISPLAY: ${{ steps.lede.outputs.display }}
           SHA: ${{ steps.lede.outputs.sha }}
           CONFIG_FILE: ${{ inputs.config_file || 'configs/ax5.config' }}
         run: |
           NOTES=release/RELEASE_NOTES.md
-          cat > "${NOTES}" <<EOF
-          # 红米 AX5（普通版）EasyMesh Agent 固件
-
-          > 基于 pulake/lede + fxfall/zmesh-prplmesh（prplMesh 6.2.0 / EasyMesh R2）编译，
-          > 用于配合 SG350H 的 zte-meshd 主控做有线回程 EasyMesh 组网。
-
-          ## 固件信息
-          | 项目 | 内容 |
-          |---|---|
-          | 编译日期 | ${DISPLAY} |
-          | 源码 | pulake/lede @ \`${SHA}\` |
-          | EasyMesh 栈 | prplMesh 6.2.0-r2 + prplmesh-helper 1.1.0-r1 |
-          | 配置文件 | \`${CONFIG_FILE}\` |
-          | 版本号 | \`${VERSION}\` |
-          | 硬件 | 普通版 AX5 / RM1800 (IPQ6000)，DDR 已升级 1GB |
-
-          ## 本固件包含
-          - **prplMesh 6.2.0**：EasyMesh R2 Controller + Agent（适配主线 hostapd UCI/nl80211）
-          - **prplmesh-helper**：开机/热插拔自动检测上游 1905.1（ethertype 0x893a）帧，
-            自动并口接管为有线 EasyMesh Agent，WPS 自主配对组网
-          - **wpad-openssl**：完整版 wpad，支持 Multi-AP / WPS
-          - **LuCI** 管理界面
-
-          ## 刷机说明
+          # 按机型生成标题、硬件、固件文件与刷机说明
+          case "${DEVICE}" in
+            jdcloud_re-ss-01)
+              TITLE="京东云无线宝 AX1800 Pro（亚瑟 / RE-SS-01）EasyMesh Agent 固件"
+              HW="京东亚瑟 / RE-SS-01 (IPQ6000)，512MB RAM + 64GB eMMC"
+              DEV_MODEL="jdcloud_re-ss-01"
+              FACTORY="*-squashfs-factory.bin"
+              cat > /tmp/flash_steps.md <<'EOS'
+          1. **确认版本**：京东亚瑟免拆刷机需原厂软件版本 ≤ r4533（更高版本需拆机/9008）。管理后台 192.168.68.1。
+          2. **开 Telnet**：浏览器 F12 控制台注入 xos 的 telnet.js 脚本；Telnet 登录 `192.168.68.1`（root / 管理密码）。
+          3. **备份核心分区**（极其重要）：`mmcblk0p6/p7`=DEVCFG（MAC/SN）、`p13/p14`=双 U-Boot、`p15`=Factory/ART 无线校准。用 `dd` 备份并通过 Web 挂载法取回电脑。
+          4. **刷 U-Boot**：下载 RE-SS-01 专用 uboot（`chenxin527/uboot-ipq60xx-emmc-build`），`dd` 写入 `p13` 和 `p14` **两个分区**。
+          5. **写分区表 → 刷固件**：断电按住 Joy/Reset 上电进 U-Boot Web（192.168.1.1），先在「img更新」写分区表，再用「固件更新」刷 `*-squashfs-factory.bin`；后续升级用 `*-squashfs-sysupgrade.bin`。
+          EOS
+              ;;
+            *)
+              TITLE="红米 AX5（普通版 RM1800）EasyMesh Agent 固件"
+              HW="普通版 AX5 / RM1800 (IPQ6000)，DDR 已升级 1GB + NAND"
+              DEV_MODEL="xiaomi_rm1800"
+              FACTORY="*-squashfs-factory.ubi"
+              cat > /tmp/flash_steps.md <<'EOS'
           1. 普通版 AX5 需先降级原厂 1.0.16 → 开 SSH → 刷 uboot 大分区 → 过渡固件备份全分区。
-          2. 首刷用 \`*-squashfs-factory.ubi\`（配合大分区 uboot），后续升级用 \`*-squashfs-sysupgrade.bin\`。
+          2. 首刷用 `*-squashfs-factory.ubi`（配合大分区 uboot），后续升级用 `*-squashfs-sysupgrade.bin`。
           3. 刷机前务必备份 Factory/ART 无线校准分区。
-
-          ## 组网用法（配合 SG350H）
-          - SG350H 开启 zte-mesh 主控并进入配对窗口。
-          - AX5 任意有线口接 SG350H LAN 口，开机后自动检测到 1905.1 帧并切换为有线 Agent。
-          - 也可手动：\`prplmesh-ctl adopt-wired\` 接管，\`prplmesh-ctl wps\` 触发配对。
-          - 查看状态：\`prplmesh-ctl status\`。
-
-          ## 校验
-          下载后请用 \`sha256sums\` 核对文件完整性。
-
-          > 提醒：这是基于刚发布的 zmesh-prplmesh feed 的编译产物，WPS 热重载依赖 hostapd ubus
-          > config_set。如遇配对后 SSID 不生效，先确认 hostapd 为完整版（本固件已默认 wpad-openssl）。
-          EOF
-          echo "发布说明已生成"
+          EOS
+              ;;
+          esac
+          {
+          echo "# ${TITLE}"
+          echo ""
+          echo "> 基于 pulake/lede + fxfall/zmesh-prplmesh（prplMesh 6.2.0 / EasyMesh R2）编译，"
+          echo "> 用于配合 SG350H 的 zte-meshd 主控做有线回程 EasyMesh 组网。"
+          echo ""
+          echo "## 固件信息"
+          echo "| 项目 | 内容 |"
+          echo "|---|---|"
+          echo "| 编译日期 | ${DISPLAY} |"
+          echo "| 源码 | pulake/lede @ \`${SHA}\` |"
+          echo "| EasyMesh 栈 | prplMesh 6.2.0-r2 + prplmesh-helper 1.1.0-r1 |"
+          echo "| 配置文件 | \`${CONFIG_FILE}\` |"
+          echo "| 设备型号 | \`${DEV_MODEL}\` |"
+          echo "| 版本号 | \`${VERSION}\` |"
+          echo "| 硬件 | ${HW} |"
+          echo ""
+          echo "## 本固件包含"
+          echo "- **prplMesh 6.2.0**：EasyMesh R2 Controller + Agent（适配主线 hostapd UCI/nl80211）"
+          echo "- **prplmesh-helper**：开机/热插拔自动检测上游 1905.1（ethertype 0x893a）帧，"
+          echo "  自动并口接管为有线 EasyMesh Agent，WPS 自主配对组网"
+          echo "- **wpad-openssl**：完整版 wpad，支持 Multi-AP / WPS"
+          echo "- **LuCI** 管理界面"
+          echo ""
+          echo "## 刷机说明"
+          cat /tmp/flash_steps.md
+          echo ""
+          echo "> 首刷固件：\`${FACTORY}\`；后续升级：\`*-squashfs-sysupgrade.bin\`。"
+          echo ""
+          echo "## 组网用法（配合 SG350H）"
+          echo "- SG350H 开启 zte-mesh 主控并进入配对窗口。"
+          echo "- 本机任意有线口接 SG350H LAN 口，开机后自动检测到 1905.1 帧并切换为有线 Agent。"
+          echo "- 也可手动：\`prplmesh-ctl adopt-wired\` 接管，\`prplmesh-ctl wps\` 触发配对。"
+          echo "- 查看状态：\`prplmesh-ctl status\`。"
+          echo ""
+          echo "## 校验"
+          echo "下载后请用 \`sha256sums\` 核对文件完整性。"
+          echo ""
+          echo "> 提醒：这是基于刚发布的 zmesh-prplmesh feed 的编译产物，WPS 热重载依赖 hostapd ubus"
+          echo "> config_set。如遇配对后 SSID 不生效，先确认 hostapd 为完整版（本固件已默认 wpad-openssl）。"
+          } > "${NOTES}"
+          echo "发布说明已生成（机型：${DEVICE}）"
 
       - name: Publish GitHub Release
         env:
@@ -232,6 +281,6 @@ jobs:
           git push origin ":refs/tags/${TAG}" 2>/dev/null || true
           gh release create "${TAG}" \
             --target "${GITHUB_SHA}" \
-            --title "AX5 EasyMesh 固件 ${TAG}" \
+            --title "prplMesh EasyMesh 固件 ${TAG}" \
             --notes-file RELEASE_NOTES.md \
             ./*

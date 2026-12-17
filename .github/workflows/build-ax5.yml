@@ -139,11 +139,18 @@ jobs:
           set -e -o pipefail
           # 过滤注释/空行后写入，避免中文说明行被误读导致 missing separator
           grep -vE '^\s*#|^\s*$' "${CONFIG_FILE}" > lede/.config
-          # 与 VIKINGYFY/OpenWRT-CI 同理：同一 .config 里同时勾选多个设备符号，
-          # 一次 make 就会把所选全部机型的固件一起编出来（不用拆多个 build job）
-          sed -i '/^CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_/d' lede/.config
+          # 与 VIKINGYFY/OpenWRT-CI 同理：启用多机型模式，同一 .config 里逐个勾选
+          # CONFIG_TARGET_DEVICE_<target>_<sub>_DEVICE_<机型>=y，一次 make 就会把所选全部机型的固件一起编出来
+          # （旧写法 CONFIG_TARGET_<target>_<sub>_DEVICE_xxx 是单选 choice，只能选一个，必须清掉）
+          sed -i -e '/^CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_/d' \
+                 -e '/^CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_/d' \
+                 -e '/^CONFIG_TARGET_MULTI_PROFILE=/d' \
+                 -e '/^CONFIG_TARGET_PER_DEVICE_ROOTFS=/d' lede/.config
+          echo "CONFIG_TARGET_MULTI_PROFILE=y" >> lede/.config
+          # 每机型独立 rootfs：各机型只带自己 profile 的包，跟自己单独编译时一致
+          echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y" >> lede/.config
           for d in ${DEVICES}; do
-            echo "CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_${d}=y" >> lede/.config
+            echo "CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_${d}=y" >> lede/.config
           done
           if [ "${ENABLE_CCACHE}" = "true" ]; then
             printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> lede/.config
@@ -154,8 +161,10 @@ jobs:
           cd lede
           make defconfig
           # 逐个校验所选机型是否都已在 .config 中生效
+          grep -q "CONFIG_TARGET_MULTI_PROFILE=y" .config \
+            || { echo "::error::多机型模式 CONFIG_TARGET_MULTI_PROFILE 未生效"; exit 1; }
           for d in ${DEVICES}; do
-            grep -q "CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_${d}=y" .config \
+            grep -q "CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_${d}=y" .config \
               || { echo "::error::机型 ${d} 未生效或不存在"; exit 1; }
           done
           grep -q "CONFIG_PACKAGE_prplmesh-helper=y" .config \
@@ -163,8 +172,8 @@ jobs:
           grep -q "CONFIG_PACKAGE_wpad-openssl=y" .config \
             || echo "::warning::wpad-openssl 未选中，检查基本版 wpad 是否冲突"
           echo "--- 已生效的设备符号 ---"
-          grep "CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_.*=y" .config
-          grep -E "prplmesh|wpad-openssl|CCACHE" .config | head -20
+          grep "CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_.*=y" .config
+          grep -E "TARGET_MULTI_PROFILE|TARGET_PER_DEVICE_ROOTFS|prplmesh|wpad-openssl|CCACHE" .config | head -20
 
       - name: Write version number
         working-directory: lede
@@ -193,17 +202,23 @@ jobs:
       - name: Verify firmware version in rootfs
         working-directory: lede
         run: |
-          # 从构建产物里自检版本号是否进入 rootfs（root-<target> 目录名随 target 变化，用通配）
-          REL=$(find build_dir -maxdepth 8 -path "*/root-*/etc/openwrt_release" 2>/dev/null | head -1)
-          if [ -z "${REL}" ]; then
+          # 从构建产物里自检版本号是否进入 rootfs（多机型各自 rootfs，逐份检查）
+          FOUND=0
+          while IFS= read -r REL; do
+            [ -n "${REL}" ] || continue
+            FOUND=$((FOUND + 1))
+            if grep -q "${VERSION}" "${REL}"; then
+              echo "--- ${REL} ---"
+              grep -E 'DISTRIB_RELEASE|DISTRIB_DESCRIPTION' "${REL}"
+            else
+              echo "::warning::${REL} 未找到版本号 ${VERSION}"
+              grep -E 'DISTRIB_RELEASE|DISTRIB_DESCRIPTION' "${REL}" || true
+            fi
+          done < <(find build_dir -maxdepth 10 -path "*/root-*/etc/openwrt_release" 2>/dev/null)
+          if [ "${FOUND}" -eq 0 ]; then
             echo "::warning::没找到 rootfs 里的 /etc/openwrt_release，跳过版本号自检"
-          elif grep -q "${VERSION}" "${REL}"; then
-            echo "--- ${REL} ---"
-            grep -E 'DISTRIB_RELEASE|DISTRIB_DESCRIPTION' "${REL}"
-            echo "版本号自检通过：${VERSION}"
           else
-            echo "::warning::未在 rootfs 找到版本号 ${VERSION}，检查构建日志"
-            grep -E 'DISTRIB_RELEASE|DISTRIB_DESCRIPTION' "${REL}" || true
+            echo "已检查 ${FOUND} 份 rootfs，目标版本号：${VERSION}"
           fi
 
       - name: Collect artifacts

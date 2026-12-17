@@ -23,6 +23,14 @@ fi
 
 /etc/init.d/uhttpd enable >/dev/null 2>&1 || true
 
+# 关键：放宽 procd 对 uhttpd 的 respawn 上限。
+# 默认是 3600s 内崩溃 5 次就永久放弃 respawn，一旦 uhttpd 进入 crash loop，
+# 后台就再也没人拉起（表现为“过一会就打不开，且不会自愈”）。改成 86400s 内
+# 允许 10000 次、间隔 3s，等于让 procd 一直把 uhttpd 拉回来，无需外部看门狗。
+if [ -f /etc/init.d/uhttpd ]; then
+	sed -i 's/^[[:space:]]*procd_set_param respawn.*/    procd_set_param respawn 86400 3 10000/' /etc/init.d/uhttpd 2>/dev/null || true
+fi
+
 # 防御性清理：移除旧版本可能装过的 uhttpd 看门狗（含自启软链接）
 /etc/init.d/uhttpd-watchdog disable >/dev/null 2>&1 || true
 /etc/init.d/uhttpd-watchdog stop >/dev/null 2>&1 || true

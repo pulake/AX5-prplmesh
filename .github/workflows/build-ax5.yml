@@ -138,6 +138,35 @@ jobs:
           chmod +x package/base-files/files/etc/uci-defaults/99-uhttpd-boot-fix
           echo "uhttpd boot fix injected."
 
+      - name: Quiet prplmesh syslog logs
+        working-directory: lede
+        run: |
+          set -e
+          # fxfall feed 自带的 160-production-log-levels.patch 把 syslog 级别从
+          # error,fatal 调高到 error,info,warning,fatal，导致 beerocks_agent 每收到
+          # 一帧 1905 CMDU 就打一条 info（"Not an Intel vendor specific message!"、
+          # topology_task 等），刷屏 logread、吃 CPU/logd 缓冲。这里把新增行里的
+          # info 去掉，保留 warning/error/fatal：日志安静，且排障能力不受影响。
+          # 只改 patch 的新增行（+ 开头），不动上下文与依赖，避免破坏 patch 应用。
+          PATCH="package/feeds/zmesh_prplmesh/prplmesh/patches/160-production-log-levels.patch"
+          if [ -f "$PATCH" ]; then
+            python3 - "$PATCH" <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          s = s.replace('"error,info,warning,fatal" CACHE STRING "Syslog level list"',
+                        '"error,warning,fatal" CACHE STRING "Syslog level list"')
+          s = s.replace('+log_global_levels=error,info,warning,fatal',
+                        '+log_global_levels=error,warning,fatal')
+          open(p, 'w', encoding='utf-8').write(s)
+          PY
+            grep -q '"error,warning,fatal" CACHE STRING "Syslog level list"' "$PATCH" \
+              || { echo "::error::无法降低 prplmesh syslog 级别"; exit 1; }
+            echo "prplmesh syslog level -> error,warning,fatal (info suppressed)"
+          else
+            echo "::warning::未找到 160-production-log-levels.patch，跳过日志降噪"
+          fi
+
       - name: Apply .config
         env:
           DEVICES: ${{ steps.lede.outputs.devices }}

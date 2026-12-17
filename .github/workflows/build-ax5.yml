@@ -271,16 +271,26 @@ jobs:
 
       - name: Publish GitHub Release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 新仓库 GITHUB_TOKEN 手动触发时创建 Release 可能 403，优先用 PAT Secret
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.lede.outputs.tag }}
         run: |
           cd release
           git config --global user.email "action@github.com"
           git config --global user.name "GitHub Action"
-          gh release delete "${TAG}" --yes --cleanup-tag 2>/dev/null || true
-          git push origin ":refs/tags/${TAG}" 2>/dev/null || true
-          gh release create "${TAG}" \
+          # 同名 Release 先删后建（gh release create 遇同名 tag 会直接报错）
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "::notice::检测到同名 Release ${TAG}，删除后重建"
+            gh release delete "${TAG}" --yes --cleanup-tag || true
+          fi
+          # Release 删掉后 tag 可能残留，显式删一次远程 tag 兜底
+          git push origin --delete "refs/tags/${TAG}" >/dev/null 2>&1 || true
+          if ! gh release create "${TAG}" \
             --target "${GITHUB_SHA}" \
             --title "prplMesh EasyMesh 固件 ${TAG}" \
             --notes-file RELEASE_NOTES.md \
-            ./*
+            ./* ; then
+            echo "::error::发布失败。若提示 403，请在仓库 Settings→Secrets→Actions 配置名为 RELEASE_TOKEN 的 PAT（需 repo scope）"
+            exit 1
+          fi
+          echo "::notice::Release 发布成功：${TAG}"

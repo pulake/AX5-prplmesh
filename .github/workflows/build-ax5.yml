@@ -1,23 +1,19 @@
-name: Build AX5 EasyMesh Firmware (prplMesh)
+name: Build IPQ60xx EasyMesh Firmware (prplMesh)
 
 on:
   workflow_dispatch:
     inputs:
       devices:
-        description: "机型：填 1 个或多个，英文逗号分隔（如 xiaomi_rm1800,jdcloud_re-ss-01）；填 all 表示全部。可选：xiaomi_rm1800(红米AX5) / jdcloud_re-ss-01(京东云亚瑟)"
+        description: "机型：填 1 个或多个，英文逗号分隔；填 all 表示全部。可选：xiaomi_rm1800(AX5普通版) / jdcloud_re-ss-01(京东云亚瑟) / qihoo_360v6(360 V6)"
         required: true
         type: string
-        default: "xiaomi_rm1800,jdcloud_re-ss-01"
-      config_file:
-        description: "配置文件路径"
-        required: true
-        default: "configs/ax5.config"
+        default: "all"
       enable_ccache:
         description: "启用 ccache + dl 缓存加速（首次建缓存，后续编译大幅提速）"
         type: boolean
         default: true
       all_kmods:
-        description: "同时编译全部 kmod 模块并打包"
+        description: "额外编译全部 kmod 并打包"
         type: boolean
         default: false
 
@@ -25,16 +21,15 @@ permissions:
   contents: write
 
 jobs:
-  # 单 job：同一个 .config 里同时勾选多个机型，一次 make 全部编出，产物一起发布到同一个 Release
-  # （参考 VIKINGYFY/OpenWRT-CI 的做法，不拆 matrix 多 job）
+  # 单个 job：同一份 .config 里勾选多个机型，一次 make 全部编出，产物统一发布到同一个 Release
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 360
     env:
       CCACHE_COMPILERCHECK: content
       CCACHE_SLOPPINESS: file_macro,locale,time_macros
       CCACHE_MAXSIZE: 4G
-      # 新仓库 GITHUB_TOKEN 手动触发时创建 Release 可能 403，优先用 PAT Secret
+      # 手动触发时用 GITHUB_TOKEN 创建 Release 可能 403，优先用仓库 Secret RELEASE_TOKEN（PAT）
       GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
 
     steps:
@@ -49,27 +44,27 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y \
-            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
-            bzip2 ccache cmake cpio curl device-tree-compiler file flex gawk gettext \
-            gcc-multilib g++-multilib git gperf haveged help2man intltool \
-            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
-            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
-            libssl-dev libtool libyaml-dev lld llvm ninja-build p7zip p7zip-full patch \
-            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
-            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
-            uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler \
+            fastjar file flex g++-multilib gawk gcc-multilib gettext genisoimage \
+            git gperf help2man intltool jq libc6-dev-i386 libelf-dev libfuse-dev \
+            libglib2.0-dev libgmp-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libnsl-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool llvm ninja-build p7zip-full patch pkgconf python3 python3-dev \
+            python3-pyelftools python3-setuptools qemu-utils rsync scons \
+            squashfs-tools subversion swig texinfo time uglifyjs unzip wget \
+            xmlto xxd xz-utils zlib1g-dev zstd
 
       - name: Parse devices & clone coolsnowwolf/lede
         id: lede
         env:
-          DEVICES_INPUT: ${{ inputs.devices || 'xiaomi_rm1800,jdcloud_re-ss-01' }}
+          DEVICES_INPUT: ${{ inputs.devices || 'all' }}
         run: |
           set -e
-          # 解析机型串：逗号/空格分隔、去重、校验；all=全部机型
           RAW="${DEVICES_INPUT//,/ }"
           if [ "${RAW,,}" = "all" ]; then
-            RAW="xiaomi_rm1800 jdcloud_re-ss-01"
+            RAW="xiaomi_rm1800 jdcloud_re-ss-01 qihoo_360v6"
           fi
           DEVICES=""
           SHORT=""
@@ -77,7 +72,8 @@ jobs:
             case "${d}" in
               xiaomi_rm1800)    s=ax5 ;;
               jdcloud_re-ss-01) s=arthur ;;
-              *) echo "::error::未知机型 ${d}（可选：xiaomi_rm1800 / jdcloud_re-ss-01）"; exit 1 ;;
+              qihoo_360v6)      s=360v6 ;;
+              *) echo "::error::未知机型 ${d}（可选：xiaomi_rm1800 / jdcloud_re-ss-01 / qihoo_360v6）"; exit 1 ;;
             esac
             case " ${DEVICES} " in *" ${d} "*) continue ;; esac
             DEVICES="${DEVICES:+${DEVICES} }${d}"
@@ -104,26 +100,28 @@ jobs:
           path: |
             lede/.ccache
             lede/dl
-          key: ax5-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
+          key: prplmesh-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
           restore-keys: |
-            ax5-ccache-${{ hashFiles('configs/**') }}-
-            ax5-ccache-
+            prplmesh-ccache-${{ hashFiles('configs/**') }}-
+            prplmesh-ccache-
 
       - name: Restore toolchain cache
         uses: actions/cache@v4
         with:
           path: |
-            lede/staging_dir
+            lede/staging_dir/host
+            lede/staging_dir/toolchain-*
             lede/build_dir/host
             lede/build_dir/toolchain-*
-          key: ax5-toolchain-${{ steps.lede.outputs.sha }}
+          key: prplmesh-toolchain-${{ steps.lede.outputs.sha }}
           restore-keys: |
-            ax5-toolchain-
+            prplmesh-toolchain-
 
-      - name: Add zmesh-prplmesh feed
+      - name: Add zmesh-prplmesh feed & update feeds
         working-directory: lede
         run: |
-          # 按 README 推荐的 feed 方式引入，确保官方 packages feed 已启用
+          set -e
+          # 按 zmesh-prplmesh README 推荐：feed 方式引入（依赖官方 packages feed 中的 python3/host）
           grep -q 'zmesh_prplmesh' feeds.conf.default || \
             echo 'src-git zmesh_prplmesh https://github.com/fxfall/zmesh-prplmesh.git' >> feeds.conf.default
           ./scripts/feeds update -a
@@ -132,22 +130,19 @@ jobs:
       - name: Apply .config
         env:
           DEVICES: ${{ steps.lede.outputs.devices }}
-          CONFIG_FILE: ${{ inputs.config_file || 'configs/ax5.config' }}
           ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
           ALL_KMODS: ${{ inputs.all_kmods || false }}
         run: |
           set -e -o pipefail
-          # 过滤注释/空行后写入，避免中文说明行被误读导致 missing separator
+          CONFIG_FILE=configs/ax5.config
+          # 过滤注释/空行，避免中文注释被 make 误读
           grep -vE '^\s*#|^\s*$' "${CONFIG_FILE}" > lede/.config
-          # 与 VIKINGYFY/OpenWRT-CI 同理：启用多机型模式，同一 .config 里逐个勾选
-          # CONFIG_TARGET_DEVICE_<target>_<sub>_DEVICE_<机型>=y，一次 make 就会把所选全部机型的固件一起编出来
-          # （旧写法 CONFIG_TARGET_<target>_<sub>_DEVICE_xxx 是单选 choice，只能选一个，必须清掉）
+          # 多机型：清掉旧的设备选择，按本次 devices 输入重新写入
           sed -i -e '/^CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_/d' \
                  -e '/^CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_/d' \
                  -e '/^CONFIG_TARGET_MULTI_PROFILE=/d' \
                  -e '/^CONFIG_TARGET_PER_DEVICE_ROOTFS=/d' lede/.config
           echo "CONFIG_TARGET_MULTI_PROFILE=y" >> lede/.config
-          # 每机型独立 rootfs：各机型只带自己 profile 的包，跟自己单独编译时一致
           echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y" >> lede/.config
           for d in ${DEVICES}; do
             echo "CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_${d}=y" >> lede/.config
@@ -160,20 +155,21 @@ jobs:
           fi
           cd lede
           make defconfig
-          # 逐个校验所选机型是否都已在 .config 中生效
+          # 校验：多机型 / 设备符号 / WiFi / NSS / prplMesh / 常用插件
           grep -q "CONFIG_TARGET_MULTI_PROFILE=y" .config \
             || { echo "::error::多机型模式 CONFIG_TARGET_MULTI_PROFILE 未生效"; exit 1; }
           for d in ${DEVICES}; do
             grep -q "CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_${d}=y" .config \
               || { echo "::error::机型 ${d} 未生效或不存在"; exit 1; }
           done
-          grep -q "CONFIG_PACKAGE_prplmesh-helper=y" .config \
-            || { echo "::error::prplmesh-helper 未生效"; exit 1; }
-          grep -q "CONFIG_PACKAGE_wpad-openssl=y" .config \
-            || echo "::warning::wpad-openssl 未选中，检查基本版 wpad 是否冲突"
+          for p in prplmesh-helper wpad-openssl kmod-ath11k-ahb kmod-qca-nss-drv kmod-qca-nss-ecm; do
+            grep -q "CONFIG_PACKAGE_${p}=y" .config \
+              || { echo "::error::关键包 ${p} 未生效"; exit 1; }
+          done
           echo "--- 已生效的设备符号 ---"
           grep "CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_.*=y" .config
-          grep -E "TARGET_MULTI_PROFILE|TARGET_PER_DEVICE_ROOTFS|prplmesh|wpad-openssl|CCACHE" .config | head -20
+          echo "--- 关键包核对 ---"
+          grep -E 'TARGET_MULTI_PROFILE|TARGET_PER_DEVICE_ROOTFS|prplmesh|wpad-openssl|ath11k|nss|luci-app-|USE_APK|CCACHE' .config | head -60
 
       - name: Write version number
         working-directory: lede
@@ -182,27 +178,30 @@ jobs:
           SHA: ${{ steps.lede.outputs.sha }}
           SHORT: ${{ steps.lede.outputs.short }}
         run: |
-          # 版本号须在 defconfig 之后追加到 .config（CONFIG_VERSION_NUMBER 非 Kconfig 符号，
-          # 再跑 defconfig 会被清掉），带引号写入，固件内 /etc/openwrt_release 与 LuCI 可见
+          # CONFIG_VERSION_NUMBER 非 Kconfig 符号，必须在 defconfig 之后写入
           VER="25.12-lede-prplmesh-${SHORT}-${DATE}-${SHA}"
           printf 'CONFIG_VERSION_NUMBER="%s"\n' "${VER}" >> .config
           grep -q "^CONFIG_VERSION_NUMBER=\"${VER}\"$" .config \
             || { echo "::error::版本号写入 .config 失败"; exit 1; }
-          echo "--- 固件版本号 ${SHORT}: ${VER} ---"
-          grep '^CONFIG_VERSION_NUMBER=' .config
+          echo "--- 固件版本号：${VER} ---"
           echo "VERSION=${VER}" >> "$GITHUB_ENV"
+
+      - name: Download sources
+        working-directory: lede
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" download 2>&1 | tee download.log || make -j1 V=s download 2>&1 | tee -a download.log
 
       - name: Build firmware
         working-directory: lede
         run: |
           set -o pipefail
-          # 一条 make 编出所有已勾选机型的固件
+          # 一次 make 编出 .config 中勾选的全部机型固件
           make -j"$(nproc)" 2>&1 | tee build.log
 
       - name: Verify firmware version in rootfs
         working-directory: lede
         run: |
-          # 从构建产物里自检版本号是否进入 rootfs（多机型各自 rootfs，逐份检查）
           FOUND=0
           while IFS= read -r REL; do
             [ -n "${REL}" ] || continue
@@ -229,7 +228,7 @@ jobs:
           set -e
           mkdir -p release
           TARGET_DIR=lede/bin/targets/qualcommax/ipq60xx
-          # 固件文件名自带机型名，直接全部收进同一个发布目录
+          # 固件文件名自带机型名，全部收进同一个发布目录
           find "${TARGET_DIR}" -maxdepth 1 -type f -exec cp -v {} release/ \;
           if [ "${ALL_KMODS}" = "true" ] && [ -d "${TARGET_DIR}/packages" ]; then
             tar -C "${TARGET_DIR}" -cf - packages | zstd -T0 -9 -o "release/prplmesh-kmods-${SHORT}-packages.tar.zst"
@@ -239,7 +238,6 @@ jobs:
 
       - name: Prepare release notes
         env:
-          CONFIG_FILE: ${{ inputs.config_file || 'configs/ax5.config' }}
           DEVICES: ${{ steps.lede.outputs.devices }}
           SHORT: ${{ steps.lede.outputs.short }}
           SHA: ${{ steps.lede.outputs.sha }}
@@ -248,68 +246,69 @@ jobs:
           DISPLAY="${{ steps.lede.outputs.display }}"
           TAG="prplmesh-${DISPLAY//-/}-${SHA}"
           echo "TAG=${TAG}" >> "$GITHUB_ENV"
-          echo "SHORT=${SHORT}" >> "$GITHUB_ENV"
 
           NOTES=RELEASE_NOTES.md
           {
-            echo "# prplMesh EasyMesh Agent 固件"
+            echo "# IPQ60xx EasyMesh Agent 固件（prplMesh）"
             echo ""
             echo "> 基于 coolsnowwolf/lede + fxfall/zmesh-prplmesh（prplMesh 6.2.0 / EasyMesh R2）编译，"
-            echo "> 用于配合 SG350H 的 zte-meshd 主控做有线回程 EasyMesh 组网。"
+            echo "> 带 WiFi（ath11k + wpad-openssl）+ NSS 硬件加速，用于有线回程 EasyMesh 组网。"
             echo ""
             echo "## 固件信息"
             echo "| 项目 | 内容 |"
             echo "|---|---|"
             echo "| 编译日期 | ${DISPLAY} |"
             echo "| 源码 | coolsnowwolf/lede @ \`${SHA}\` |"
-            echo "| EasyMesh 栈 | prplMesh 6.2.0-r2 + prplmesh-helper 1.1.0-r1 |"
-            echo "| 配置文件 | \`${CONFIG_FILE}\` |"
+            echo "| EasyMesh | prplMesh 6.2.0-r2 + prplmesh-helper 1.1.0-r1 |"
+            echo "| WiFi | ath11k（ipq6018 固件）+ wpad-openssl（Multi-AP / WPS）|"
+            echo "| 硬件加速 | NSS：qca-nss-drv / ecm / dp / ssdk + nss-firmware-ipq6018 |"
             echo "| 本次机型 | ${DEVICES}（一次编译全部产出） |"
-            echo "| 固件版本号 | 固件内 \`/etc/openwrt_release\` 可见（含机型与编译日期）|"
+            echo "| 版本号 | 固件内 \`/etc/openwrt_release\` 可见（含机型与编译日期）|"
             echo ""
-            echo "## 本固件包含"
-            echo "- **prplMesh 6.2.0**：EasyMesh R2 Controller + Agent（适配主线 hostapd UCI/nl80211）"
-            echo "- **prplmesh-helper**：开机/热插拔自动检测上游 1905.1（ethertype 0x893a）帧，"
-            echo "  自动并口接管为有线 EasyMesh Agent，WPS 自主配对组网"
-            echo "- **wpad-openssl**：完整版 wpad，支持 Multi-AP / WPS"
-            echo "- **LuCI** 管理界面"
+            echo "## 内置常用插件"
+            echo "- LuCI + 中文语言包 + default-settings + autocore-arm"
+            echo "- luci-app-autoreboot（定时重启）、luci-app-firewall、luci-app-package-manager"
+            echo "- luci-app-ttyd、luci-app-commands、luci-app-filemanager"
+            echo "- luci-app-upnp、luci-app-ddns、luci-app-wol、luci-app-natmap、luci-app-sqm"
+            echo "- luci-app-mosdns、luci-app-diskman、luci-app-arpbind"
             echo ""
             echo "## 机型与刷机说明"
           } > "${NOTES}"
 
           case " ${DEVICES} " in *" xiaomi_rm1800 "*)
             cat >> "${NOTES}" <<'EOS'
-          ### 红米 AX5（普通版 RM1800 / IPQ6000，DDR 已升级 1GB + NAND）
-          1. 普通版 AX5 需先降级原厂 1.0.16 → 开 SSH → 刷 uboot 大分区 → 过渡固件备份全分区。
-          2. 首刷用 `*-factory.ubi`（配合大分区 uboot），后续升级用 `*-sysupgrade.bin`。
-          3. 刷机前务必备份 Factory/ART 无线校准分区。
+          ### 红米 AX5 普通版（RM1800 / IPQ6000，NAND）
+          - 首刷用 `*-factory.ubi`（需大分区 U-Boot），后续升级用 `*-sysupgrade.bin`。
+          - 刷机前务必备份 Factory/ART 无线校准分区。
           EOS
           ;; esac
 
           case " ${DEVICES} " in *" jdcloud_re-ss-01 "*)
             cat >> "${NOTES}" <<'EOS'
 
-          ### 京东云无线宝 AX1800 Pro（亚瑟 / RE-SS-01，512MB RAM + 64GB eMMC）
-          1. **确认版本**：免拆刷机需原厂软件版本 ≤ r4533（更高需拆机/9008）。管理后台 192.168.68.1。
-          2. **开 Telnet**：浏览器 F12 控制台注入 xos 的 telnet.js 脚本；Telnet 登录 `192.168.68.1`（root / 管理密码）。
-          3. **备份核心分区**（极其重要）：`mmcblk0p6/p7`=DEVCFG（MAC/SN）、`p13/p14`=双 U-Boot、`p15`=Factory/ART 无线校准。用 `dd` 备份并通过 Web 挂载法取回电脑。
-          4. **刷 U-Boot**：下载 RE-SS-01 专用 uboot（`chenxin527/uboot-ipq60xx-emmc-build`），`dd` 写入 `p13` 和 `p14` **两个分区**。
-          5. **写分区表 → 刷固件**：断电按住 Joy/Reset 上电进 U-Boot Web（192.168.1.1），先写分区表，再刷 `*-factory.bin`；后续升级用 `*-sysupgrade.bin`。
+          ### 京东云亚瑟 AX1800 Pro（RE-SS-01 / IPQ6000，eMMC）
+          - 需先刷 eMMC 版 U-Boot（写入 p13/p14 双分区），再刷 `*-factory.bin` 首刷。
+          - 后续升级用 `*-sysupgrade.bin`。刷机前备份 DEVCFG / U-Boot / Factory 分区。
+          EOS
+          ;; esac
+
+          case " ${DEVICES} " in *" qihoo_360v6 "*)
+            cat >> "${NOTES}" <<'EOS'
+
+          ### 360 V6（Qihoo 360V6 / IPQ6000，NAND）
+          - 与 AX5 同为 UbiFit 布局，首刷 `*-factory.ubi`，后续升级 `*-sysupgrade.bin`。
+          - 刷机前备份 Factory/ART 无线校准分区。
           EOS
           ;; esac
 
           {
             echo ""
-            echo "## 组网用法（配合 SG350H）"
-            echo "- SG350H 开启 zte-mesh 主控并进入配对窗口。"
-            echo "- 本机任意有线口接 SG350H LAN 口，开机后自动检测到 1905.1 帧并切换为有线 Agent。"
-            echo "- 也可手动：\`prplmesh-ctl adopt-wired\` 接管，\`prplmesh-ctl wps\` 触发配对。"
-            echo "- 查看状态：\`prplmesh-ctl status\`。"
+            echo "## 组网用法"
+            echo "- 任意有线口接上游 EasyMesh 主路由 LAN 口，开机自动检测 1905.1 帧并接管为有线 Agent。"
+            echo "- 手动：\`prplmesh-ctl adopt-wired\` 接管，\`prplmesh-ctl wps\` 触发配对，\`prplmesh-ctl status\` 查看状态。"
             echo ""
             echo "## 校验"
             echo "- 下载后用 \`sha256sum -c sha256sums\` 核对全部固件。"
-            echo ""
-            echo "> 提醒：WPS 热重载依赖 hostapd ubus config_set。如遇配对后 SSID 不生效，先确认 hostapd 为完整版（本固件已默认 wpad-openssl）。"
           } >> "${NOTES}"
 
       - name: Publish GitHub Release
@@ -321,7 +320,7 @@ jobs:
           cd release
           git config --global user.email "action@github.com"
           git config --global user.name "GitHub Action"
-          # 同名 Release 先删后建（gh release create 遇同名 tag 会直接报错）
+          # 同名 Release 先删后建（gh release create 遇同名 tag 会报错）
           if gh release view "${TAG}" >/dev/null 2>&1; then
             echo "::notice::检测到同名 Release ${TAG}，删除后重建"
             gh release delete "${TAG}" --yes --cleanup-tag || true

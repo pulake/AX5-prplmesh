@@ -60,7 +60,7 @@ jobs:
             qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
             uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
 
-      - name: Parse devices & clone pulake/lede
+      - name: Parse devices & clone coolsnowwolf/lede
         id: lede
         env:
           DEVICES_INPUT: ${{ inputs.devices || 'xiaomi_rm1800,jdcloud_re-ss-01' }}
@@ -85,7 +85,7 @@ jobs:
           done
           [ -n "${DEVICES}" ] || { echo "::error::未解析到任何机型"; exit 1; }
 
-          git clone --depth=1 https://github.com/pulake/lede.git lede
+          git clone --depth=1 https://github.com/coolsnowwolf/lede.git lede
           SHA=$(git -C lede rev-parse --short HEAD)
           DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
           DISPLAY=$(TZ='Asia/Shanghai' date +'%Y-%m-%d')
@@ -254,14 +254,14 @@ jobs:
           {
             echo "# prplMesh EasyMesh Agent 固件"
             echo ""
-            echo "> 基于 pulake/lede + fxfall/zmesh-prplmesh（prplMesh 6.2.0 / EasyMesh R2）编译，"
+            echo "> 基于 coolsnowwolf/lede + fxfall/zmesh-prplmesh（prplMesh 6.2.0 / EasyMesh R2）编译，"
             echo "> 用于配合 SG350H 的 zte-meshd 主控做有线回程 EasyMesh 组网。"
             echo ""
             echo "## 固件信息"
             echo "| 项目 | 内容 |"
             echo "|---|---|"
             echo "| 编译日期 | ${DISPLAY} |"
-            echo "| 源码 | pulake/lede @ \`${SHA}\` |"
+            echo "| 源码 | coolsnowwolf/lede @ \`${SHA}\` |"
             echo "| EasyMesh 栈 | prplMesh 6.2.0-r2 + prplmesh-helper 1.1.0-r1 |"
             echo "| 配置文件 | \`${CONFIG_FILE}\` |"
             echo "| 本次机型 | ${DEVICES}（一次编译全部产出） |"

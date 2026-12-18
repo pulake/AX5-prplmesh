@@ -1,49 +1,54 @@
 #!/bin/sh
-# 保证 LuCI / uhttpd 后台稳定（v3）。
+# 保证 LuCI / uhttpd 后台稳定（v4）。
 #
-# 背景与根因（来自实机日志）：
-#   - dmesg 无 segfault、无 oom-kill，free 内存充足 => 不是内核崩溃或 OOM。
-#   - procd 日志是 "Instance uhttpd::instance1 in a crash loop ..." => uhttpd
-#     进程反复退出后被 procd 拉起。
-#   - 曾手动装过每 30s 执行 /etc/init.d/uhttpd start 的看门狗，它和 uhttpd
-#     自带的 procd respawn 同时管理同一个服务，多个实例抢 80/443 端口，
-#     bind 失败退出 => crash loop。看门狗是 crash loop 的主要来源。
-#   - 命令行 "-n 3" 表示最多 3 个并发 CGI/RPC，插件多时页面并发 XHR 会被拒，
-#     表现为 "backend 打不开 / XHR aborted"。
+# 根因回顾（来自实机日志与 v3 回归）：
+#   - 真正的 crash loop 来源是历史看门狗（每 30s start）与 procd respawn
+#     同时管理同一服务，多实例抢 80/443 端口，bind 失败退出。
+#   - v3 曾尝试用 sed -i 改写 /etc/init.d/uhttpd 的 respawn 参数，但
+#     BusyBox sed -i 通过"重建文件"实现，会把执行位 755 冲成 644，
+#     导致 procd 无法执行该脚本 -> uhttpd 永久起不来（Permission denied, rc=126）。
+#     这正是设备"页面彻底打不开、ps 里没有 uhttpd"的直接原因。
+#   - v3 的 respawn 参数顺序也写反了。procd 的三个参数是
+#     <窗口秒> <间隔秒> <重试次数>，源码默认值就是 {3600,5,5}：
+#     崩溃 5 秒后自愈，完全够用，无需自定义。
 #
-# 修复三件事（幂等，可重复执行）：
-#   1) 用正确的 procd respawn：窗口 3600s、最多 10 次、间隔 1s。
-#      旧版误把间隔写成 10000（当成了毫秒），实际单位是秒——会导致崩溃后
-#      等近 3 小时才自愈，这正是"页面死很久"的元凶，必须改正。
-#   2) 提高 uhttpd 并发上限（max_requests / max_connections）。
-#   3) 彻底清掉所有历史看门狗，让 procd 独占管理 uhttpd。
-#   4) 放大 logd 缓冲到 512KB，便于以后抓现场。
-#
-# 重要：uci-defaults 只在首次开机执行。为对抗 sysupgrade 保留 overlay 导致
-# 修复失效，脚本会把同一套"幂等修复"写进 /etc/rc.local，保证每次开机重放。
+# v4 修复策略：
+#   1) 把历史上被 v1/v2/v3 改坏的 respawn 行还原为 procd 默认，且
+#      任何 sed -i 之后立即 chmod 755 恢复执行位（关键）。
+#   2) 只清看门狗、只调 uci 并发，不再用自定义参数管理 respawn。
+#   3) rc.local 幂等段只做清理/并发 + 兜底 chmod，绝不 sed init 脚本。
+#   4) logd 缓冲放大到 512KB，便于抓现场。
 
-APPLY_FIX() {
-	# 1) 修正 procd respawn（参数：窗口秒 次数 间隔秒），错了就会"死很久"
-	if [ -f /etc/init.d/uhttpd ]; then
-		sed -i 's/^[[:space:]]*procd_set_param respawn.*/    procd_set_param respawn 3600 10 1 # uhttpd-stability/' \
-			/etc/init.d/uhttpd 2>/dev/null || true
-	fi
+# 关键：BusyBox sed -i 会丢执行位，任何改动后都要恢复
+ensure_exec() {
+	[ -f /etc/init.d/uhttpd ] && chmod 755 /etc/init.d/uhttpd 2>/dev/null || true
+}
 
-	# 2) 提高并发：默认 max_requests=3 会让多插件 LuCI 页面的并发 RPC 被拒
-	if command -v uci >/dev/null 2>&1; then
-		uci -q set uhttpd.main.max_requests='16'
-		uci -q set uhttpd.main.max_connections='200'
-		uci -q commit uhttpd
-	fi
-
-	# 3) 清理所有已知的历史看门狗（含用户手动创建的），避免抢端口
+cleanup_watchdogs() {
 	for wd in uhttpd-watchdog uhttpd_guard uhttpd-monitor luci-watchdog; do
-		if [ -e "/etc/init.d/$wd" ]; then
+		if [ -e "/etc/init.d/$wd" ] || ls /etc/rc.d/*"$wd" >/dev/null 2>&1; then
 			/etc/init.d/$wd stop >/dev/null 2>&1 || true
 			/etc/init.d/$wd disable >/dev/null 2>&1 || true
 			rm -f "/etc/init.d/$wd" /etc/rc.d/*"$wd" 2>/dev/null || true
 		fi
 	done
+}
+
+set_concurrency() {
+	if command -v uci >/dev/null 2>&1; then
+		uci -q set uhttpd.main.max_requests='16'
+		uci -q set uhttpd.main.max_connections='200'
+		uci -q commit uhttpd
+	fi
+}
+
+# 还原 respawn 为 procd 默认（默认=崩溃 5s 自愈，无需自定义参数）
+restore_respawn() {
+	if [ -f /etc/init.d/uhttpd ]; then
+		sed -i 's/^[[:space:]]*procd_set_param respawn.*/    procd_set_param respawn/' \
+			/etc/init.d/uhttpd 2>/dev/null || true
+		ensure_exec
+	fi
 }
 
 # ---- 首次开机：立即应用 ----
@@ -53,31 +58,30 @@ if command -v uci >/dev/null 2>&1; then
 	/etc/init.d/log restart >/dev/null 2>&1 || true
 fi
 /etc/init.d/uhttpd enable >/dev/null 2>&1 || true
-APPLY_FIX
+restore_respawn
+cleanup_watchdogs
+set_concurrency
+ensure_exec
 
-# ---- 每次开机重放：写进 rc.local（幂等，不主动 start，不与 procd 抢）----
+# ---- 每次开机重放（幂等；不主动 start，不 sed init 脚本）----
 RC=/etc/rc.local
 [ -f "$RC" ] || { printf '#!/bin/sh\nexit 0\n' > "$RC"; chmod +x "$RC"; }
-# 先删掉旧版本可能写入的整段（旧段用 uhttpd-boot-fix / uhttpd-stability 标记）
 sed -i '/# uhttpd-stability BEGIN/,/# uhttpd-stability END/d' "$RC" 2>/dev/null || true
-sed -i '/^# uhttpd-boot-fix/,/^exit 0$/d' "$RC" 2>/dev/null || true
-# 在 exit 0 之前插入新段
 sed -i '/^exit 0$/d' "$RC" 2>/dev/null || true
 cat >> "$RC" <<'RCEOF'
-# uhttpd-stability BEGIN (每次开机幂等重放，不主动 start)
-if [ -f /etc/init.d/uhttpd ]; then
-	sed -i 's/^[[:space:]]*procd_set_param respawn.*/    procd_set_param respawn 3600 10 1 # uhttpd-stability/' /etc/init.d/uhttpd 2>/dev/null
-fi
+# uhttpd-stability BEGIN
+for wd in uhttpd-watchdog uhttpd_guard uhttpd-monitor luci-watchdog; do
+	if [ -e "/etc/init.d/$wd" ]; then
+		/etc/init.d/$wd stop >/dev/null 2>&1
+		/etc/init.d/$wd disable >/dev/null 2>&1
+		rm -f "/etc/init.d/$wd" /etc/rc.d/*"$wd" 2>/dev/null
+	fi
+done
 uci -q set uhttpd.main.max_requests='16'
 uci -q set uhttpd.main.max_connections='200'
 uci -q commit uhttpd
-for wd in uhttpd-watchdog uhttpd_guard uhttpd-monitor luci-watchdog; do
-	if [ -e /etc/init.d/$wd ]; then
-		/etc/init.d/$wd stop >/dev/null 2>&1
-		/etc/init.d/$wd disable >/dev/null 2>&1
-		rm -f /etc/init.d/$wd /etc/rc.d/*$wd 2>/dev/null
-	fi
-done
+# 兜底：历史 sed 可能把执行位冲掉，这里确保可被执行
+[ -f /etc/init.d/uhttpd ] && chmod 755 /etc/init.d/uhttpd 2>/dev/null
 # uhttpd-stability END
 exit 0
 RCEOF

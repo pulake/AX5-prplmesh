@@ -167,6 +167,25 @@ jobs:
             echo "::warning::未找到 160-production-log-levels.patch，跳过日志降噪"
           fi
 
+      - name: Enable 802.11k/v/r fast roaming in prplMesh
+        working-directory: lede
+        run: |
+          set -e
+          # beerocks 默认只做 EasyMesh steering，不写 802.11r/k/v 参数，导致
+          # Analiti 显示三个 Not supported、手机走完整握手切换（~1s）。
+          # 注入一个 patch 到 assign_auth_encr_parameters()，让 hostapd 配置带上
+          # ieee80211r/k/v + mobility_domain + ft_psk_generate_local（WPA2-PSK
+          # 本地生成 PMK，无需 RADIUS）。已在 100-180 全部补丁后验证可干净应用。
+          PDIR="package/feeds/zmesh_prplmesh/prplmesh/patches"
+          if [ -d "$PDIR" ]; then
+            echo "LS0tIGEvY29tbW9uL2JlZXJvY2tzL2J3bC9ubDgwMjExL2FwX3dsYW5faGFsX25sODAyMTEuY3BwCisrKyBiL2NvbW1vbi9iZWVyb2Nrcy9id2wvbmw4MDIxMS9hcF93bGFuX2hhbF9ubDgwMjExLmNwcApAQCAtMzMxLDYgKzMzMSwxOSBAQAogICAgIGNvbmYuc2V0X2NyZWF0ZV92YWx1ZSh2YXBfaWQsICJ3cGFfcGFzc3BocmFzZSIsIHdwYV9wYXNzcGhyYXNlKTsKICAgICBjb25mLnNldF9jcmVhdGVfdmFsdWUodmFwX2lkLCAiZGlzYWJsZV9wbWtzYV9jYWNoaW5nIiwgZGlzYWJsZV9wbWtzYV9jYWNoaW5nKTsKICAgICBjb25mLnNldF9jcmVhdGVfdmFsdWUodmFwX2lkLCAid3BhX2Rpc2FibGVfZWFwb2xfa2V5X3JldHJpZXMiLCB3cGFfZGlzYWJsZV9lYXBvbF9rZXlfcmV0cmllcyk7CisKKyAgICAvLyBFbmFibGUgODAyLjExay92L3IgZmFzdCBCU1MgdHJhbnNpdGlvbiAocm9hbWluZykgb24gYWxsIGZyb250aGF1bCBWQVBzLgorICAgIC8vIG1vYmlsaXR5X2RvbWFpbiBtdXN0IGJlIGlkZW50aWNhbCBhY3Jvc3MgZXZlcnkgQVAgaW4gdGhlIE1lc2ggZm9yIEZUIHRvIHdvcmsuCisgICAgLy8gZnRfcHNrX2dlbmVyYXRlX2xvY2FsIGxldHMgaG9zdGFwZCBkZXJpdmUgUE1LLVIxIGxvY2FsbHkgZnJvbSB0aGUgUFNLLAorICAgIC8vIHNvIG5vIGV4dGVybmFsIFJBRElVUyAvIHIwa2ggLyByMWtoIGNvbmZpZ3VyYXRpb24gaXMgcmVxdWlyZWQgKFdQQTItUFNLKS4KKyAgICBjb25mLnNldF9jcmVhdGVfdmFsdWUodmFwX2lkLCAiaWVlZTgwMjExciIsICIxIik7CisgICAgY29uZi5zZXRfY3JlYXRlX3ZhbHVlKHZhcF9pZCwgIm1vYmlsaXR5X2RvbWFpbiIsICI0ZjU3Iik7CisgICAgY29uZi5zZXRfY3JlYXRlX3ZhbHVlKHZhcF9pZCwgImZ0X3Bza19nZW5lcmF0ZV9sb2NhbCIsICIxIik7CisgICAgY29uZi5zZXRfY3JlYXRlX3ZhbHVlKHZhcF9pZCwgImllZWU4MDIxMWsiLCAiMSIpOworICAgIGNvbmYuc2V0X2NyZWF0ZV92YWx1ZSh2YXBfaWQsICJpZWVlODAyMTF2IiwgIjEiKTsKKyAgICBjb25mLnNldF9jcmVhdGVfdmFsdWUodmFwX2lkLCAiYnNzX3RyYW5zaXRpb24iLCAiMSIpOworICAgIGNvbmYuc2V0X2NyZWF0ZV92YWx1ZSh2YXBfaWQsICJycm1fbmVpZ2hib3JfcmVwb3J0IiwgIjEiKTsKKyAgICBjb25mLnNldF9jcmVhdGVfdmFsdWUodmFwX2lkLCAicmVhc3NvY2lhdGlvbl9kZWFkbGluZSIsICIxMDAwIik7CiAgICAgcmV0dXJuIHRydWU7CiB9CiAK" | base64 -d > "$PDIR/190-enable-11kvr.patch"
+            grep -q 'ieee80211r' "$PDIR/190-enable-11kvr.patch" \
+              || { echo "::error::190 补丁写入失败"; exit 1; }
+            echo "802.11k/v/r roaming patch injected (mobility_domain=4f57)"
+          else
+            echo "::warning::未找到 $PDIR，跳过 802.11k/v/r 注入"
+          fi
+
       - name: Apply .config
         env:
           DEVICES: ${{ steps.lede.outputs.devices }}

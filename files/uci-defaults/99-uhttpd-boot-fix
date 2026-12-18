@@ -1,27 +1,33 @@
 #!/bin/sh
-# 保证 LuCI / uhttpd 后台稳定（v4）。
+# 保证 LuCI / uhttpd 后台稳定（v5）。
 #
-# 根因回顾（来自实机日志与 v3 回归）：
-#   - 真正的 crash loop 来源是历史看门狗（每 30s start）与 procd respawn
-#     同时管理同一服务，多实例抢 80/443 端口，bind 失败退出。
-#   - v3 曾尝试用 sed -i 改写 /etc/init.d/uhttpd 的 respawn 参数，但
-#     BusyBox sed -i 通过"重建文件"实现，会把执行位 755 冲成 644，
-#     导致 procd 无法执行该脚本 -> uhttpd 永久起不来（Permission denied, rc=126）。
-#     这正是设备"页面彻底打不开、ps 里没有 uhttpd"的直接原因。
-#   - v3 的 respawn 参数顺序也写反了。procd 的三个参数是
-#     <窗口秒> <间隔秒> <重试次数>，源码默认值就是 {3600,5,5}：
-#     崩溃 5 秒后自愈，完全够用，无需自定义。
+# 血泪教训（v3/v4 连续踩坑，务必记住）：
+#   - v3 用 sed -i 改写 /etc/init.d/uhttpd 的 respawn 行。BusyBox sed -i 通过
+#     "重建文件"实现：先丢执行位(755->644)，在某些文件系统上甚至把文件截断成
+#     0 字节。结果是 procd 无法执行 / 执行空脚本什么都不做 -> uhttpd 永久起不来
+#     （Permission denied rc=126 或静默无进程，ps/netstat 全空，页面打不开）。
+#   - v4 试图在 sed 后 chmod 755 补救，但文件已被清空的场景救不回来。
+#   => 结论：绝对不要用 sed 直接改写 /etc/init.d/uhttpd 这种由 procd 执行的脚本。
 #
-# v4 修复策略：
-#   1) 把历史上被 v1/v2/v3 改坏的 respawn 行还原为 procd 默认，且
-#      任何 sed -i 之后立即 chmod 755 恢复执行位（关键）。
-#   2) 只清看门狗、只调 uci 并发，不再用自定义参数管理 respawn。
-#   3) rc.local 幂等段只做清理/并发 + 兜底 chmod，绝不 sed init 脚本。
-#   4) logd 缓冲放大到 512KB，便于抓现场。
+# v5 策略（不再碰 init 脚本内容）：
+#   1) 只做"健康检测"：若 /etc/init.d/uhttpd 为空/不可执行，从只读 /rom 里的
+#      出厂原版复制回来并 chmod 755。原版本身 respawn 就是默认值(3600 5 5，
+#      崩溃 5 秒自愈)，无需任何自定义。
+#   2) 清掉历史上与 procd 抢端口的看门狗。
+#   3) 提高 uci 并发（不碰文件）。
+#   4) 放大 logd 缓冲。rc.local 段只重复"检测+恢复+清理"，绝不 sed init 脚本。
 
-# 关键：BusyBox sed -i 会丢执行位，任何改动后都要恢复
-ensure_exec() {
-	[ -f /etc/init.d/uhttpd ] && chmod 755 /etc/init.d/uhttpd 2>/dev/null || true
+# 健康检测：init 脚本为空/不可执行时，从 /rom 原版恢复（不修改内容）
+ensure_uhttpd_script() {
+	[ -f /etc/init.d/uhttpd ] || { [ -f /rom/etc/init.d/uhttpd ] && {
+		cp -f /rom/etc/init.d/uhttpd /etc/init.d/uhttpd 2>/dev/null || true
+		chmod 755 /etc/init.d/uhttpd 2>/dev/null || true
+	}; return; }
+	# 零字节 = 被 sed 截断坏，必须恢复
+	if [ ! -s /etc/init.d/uhttpd ] && [ -f /rom/etc/init.d/uhttpd ]; then
+		cp -f /rom/etc/init.d/uhttpd /etc/init.d/uhttpd 2>/dev/null || true
+	fi
+	chmod 755 /etc/init.d/uhttpd 2>/dev/null || true
 }
 
 cleanup_watchdogs() {
@@ -42,34 +48,28 @@ set_concurrency() {
 	fi
 }
 
-# 还原 respawn 为 procd 默认（默认=崩溃 5s 自愈，无需自定义参数）
-restore_respawn() {
-	if [ -f /etc/init.d/uhttpd ]; then
-		sed -i 's/^[[:space:]]*procd_set_param respawn.*/    procd_set_param respawn/' \
-			/etc/init.d/uhttpd 2>/dev/null || true
-		ensure_exec
-	fi
-}
-
 # ---- 首次开机：立即应用 ----
 if command -v uci >/dev/null 2>&1; then
 	uci set system.@system[0].log_size='512'
 	uci commit system
 	/etc/init.d/log restart >/dev/null 2>&1 || true
 fi
+ensure_uhttpd_script
 /etc/init.d/uhttpd enable >/dev/null 2>&1 || true
-restore_respawn
 cleanup_watchdogs
 set_concurrency
-ensure_exec
 
-# ---- 每次开机重放（幂等；不主动 start，不 sed init 脚本）----
+# ---- 每次开机重放（幂等；不主动 start，绝不 sed init 脚本）----
 RC=/etc/rc.local
 [ -f "$RC" ] || { printf '#!/bin/sh\nexit 0\n' > "$RC"; chmod +x "$RC"; }
 sed -i '/# uhttpd-stability BEGIN/,/# uhttpd-stability END/d' "$RC" 2>/dev/null || true
 sed -i '/^exit 0$/d' "$RC" 2>/dev/null || true
 cat >> "$RC" <<'RCEOF'
 # uhttpd-stability BEGIN
+if [ ! -s /etc/init.d/uhttpd ] && [ -f /rom/etc/init.d/uhttpd ]; then
+	cp -f /rom/etc/init.d/uhttpd /etc/init.d/uhttpd 2>/dev/null
+fi
+chmod 755 /etc/init.d/uhttpd 2>/dev/null
 for wd in uhttpd-watchdog uhttpd_guard uhttpd-monitor luci-watchdog; do
 	if [ -e "/etc/init.d/$wd" ]; then
 		/etc/init.d/$wd stop >/dev/null 2>&1
@@ -80,8 +80,6 @@ done
 uci -q set uhttpd.main.max_requests='16'
 uci -q set uhttpd.main.max_connections='200'
 uci -q commit uhttpd
-# 兜底：历史 sed 可能把执行位冲掉，这里确保可被执行
-[ -f /etc/init.d/uhttpd ] && chmod 755 /etc/init.d/uhttpd 2>/dev/null
 # uhttpd-stability END
 exit 0
 RCEOF

@@ -127,6 +127,24 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      - name: Hide LuCI wireless settings page (AC-managed Agent)
+        working-directory: lede
+        run: |
+          set -e
+          # 这台节点是受 350h Controller 管理的 EasyMesh Agent：WiFi 的 SSID/加密
+          # 由 AC 通过 1905 下发、beerocks 写进 hostapd 运行时，不落 UCI wireless。
+          # LuCI「网络->无线」页显示的是出厂默认的 LEDE/none（假配置），改了也会被
+          # 下发覆盖。移除该菜单项避免误导/误操作；「状态->无线」只读页保留。
+          MENU=$(find feeds/luci -path '*/menu.d/luci-mod-network.json' -type f 2>/dev/null | head -1)
+          if [ -n "$MENU" ]; then
+            echo "ewoJImFkbWluL25ldHdvcmsvc3dpdGNoIjogewoJCSJ0aXRsZSI6ICJTd2l0Y2giLAoJCSJvcmRlciI6IDIwLAoJCSJhY3Rpb24iOiB7CgkJCSJ0eXBlIjogInZpZXciLAoJCQkicGF0aCI6ICJuZXR3b3JrL3N3aXRjaCIKCQl9LAoJCSJkZXBlbmRzIjogewoJCQkiYWNsIjogWyAibHVjaS1tb2QtbmV0d29yay1jb25maWciIF0sCgkJCSJmcyI6IHsgIi9zYmluL3N3Y29uZmlnIjogImV4ZWN1dGFibGUiIH0sCgkJCSJ1Y2kiOiB7ICJuZXR3b3JrIjogeyAiQHN3aXRjaCI6IHRydWUgfSB9CgkJfQoJfSwKCgoKCSJhZG1pbi9uZXR3b3JrL3JlbW90ZV9hZGRyLyoiOiB7CgkJImFjdGlvbiI6IHsKCQkJInR5cGUiOiAiY2FsbCIsCgkJCSJtb2R1bGUiOiAibHVjaS5jb250cm9sbGVyLmFkbWluLm5ldHdvcmsiLAoJCQkiZnVuY3Rpb24iOiAicmVtb3RlX2FkZHIiCgkJfQoJfSwKCgkiYWRtaW4vbmV0d29yay9uZXR3b3JrIjogewoJCSJ0aXRsZSI6ICJJbnRlcmZhY2VzIiwKCQkib3JkZXIiOiAxMCwKCQkiYWN0aW9uIjogewoJCQkidHlwZSI6ICJ2aWV3IiwKCQkJInBhdGgiOiAibmV0d29yay9pbnRlcmZhY2VzIgoJCX0sCgkJImRlcGVuZHMiOiB7CgkJCSJhY2wiOiBbICJsdWNpLW1vZC1uZXR3b3JrLWNvbmZpZyIgXQoJCX0KCX0sCgoJImFkbWluL25ldHdvcmsvcm91dGVzIjogewoJCSJ0aXRsZSI6ICJSb3V0aW5nIiwKCQkib3JkZXIiOiAzMCwKCQkiYWN0aW9uIjogewoJCQkidHlwZSI6ICJ2aWV3IiwKCQkJInBhdGgiOiAibmV0d29yay9yb3V0ZXMiCgkJfSwKCQkiZGVwZW5kcyI6IHsKCQkJImFjbCI6IFsgImx1Y2ktbW9kLW5ldHdvcmstY29uZmlnIiBdCgkJfQoJfSwKCgkiYWRtaW4vbmV0d29yay9kaGNwIjogewoJCSJ0aXRsZSI6ICJESENQIiwKCQkib3JkZXIiOiA0MCwKCQkiYWN0aW9uIjogewoJCQkidHlwZSI6ICJ2aWV3IiwKCQkJInBhdGgiOiAibmV0d29yay9kaGNwIgoJCX0sCgkJImRlcGVuZHMiOiB7CgkJCSJhY2wiOiBbICJsdWNpLW1vZC1uZXR3b3JrLWRoY3AiIF0sCgkJCSJmcyI6IFsKCQkJCXsgIi91c3Ivc2Jpbi9vZGhjcGQiOiAiZXhlY3V0YWJsZSIgfSwKCQkJCXsgIi91c3Ivc2Jpbi9kbnNtYXNxIjogImV4ZWN1dGFibGUiIH0KCQkJXSwKCQkJInVjaSI6IHsgImRoY3AiOiB0cnVlIH0KCQl9Cgl9LAoKCSJhZG1pbi9uZXR3b3JrL2RucyI6IHsKCQkidGl0bGUiOiAiRE5TIiwKCQkib3JkZXIiOiA0NSwKCQkiYWN0aW9uIjogewoJCQkidHlwZSI6ICJ2aWV3IiwKCQkJInBhdGgiOiAibmV0d29yay9kbnMiCgkJfSwKCQkiZGVwZW5kcyI6IHsKCQkJImFjbCI6IFsgImx1Y2ktbW9kLW5ldHdvcmstZG5zIiBdLAoJCQkiZnMiOiB7ICIvdXNyL3NiaW4vZG5zbWFzcSI6ICJleGVjdXRhYmxlIiB9LAoJCQkidWNpIjogeyAiZGhjcCI6IHRydWUgfQoJCX0KCX0sCgoJImFkbWluL25ldHdvcmsvZGlhZ25vc3RpY3MiOiB7CgkJInRpdGxlIjogIkRpYWdub3N0aWNzIiwKCQkib3JkZXIiOiA1MCwKCQkiYWN0aW9uIjogewoJCQkidHlwZSI6ICJ2aWV3IiwKCQkJInBhdGgiOiAibmV0d29yay9kaWFnbm9zdGljcyIKCQl9LAoJCSJkZXBlbmRzIjogewoJCQkiYWNsIjogWyAibHVjaS1tb2QtbmV0d29yay1kaWFnbm9zdGljcyIgXQoJCX0KCX0KfQo=" | base64 -d > "$MENU"
+            python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if 'admin/network/wireless' not in d and 'admin/network/network' in d else 1)" "$MENU" \
+              || { echo "::error::菜单 JSON 校验失败"; exit 1; }
+            echo "LuCI wireless settings menu hidden -> $MENU"
+          else
+            echo "::warning::未找到 luci-mod-network.json，跳过隐藏无线设置页"
+          fi
+
       - name: Fix prplMesh auto-adopt to bridge all LAN ports
         working-directory: lede
         run: |
